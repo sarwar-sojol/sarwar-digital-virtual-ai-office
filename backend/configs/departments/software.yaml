@@ -1,0 +1,17 @@
+# Software Department Preset
+roles:
+  - PM
+  - Frontend
+  - Backend
+  - DevOps
+  - QA
+  - Designer
+  - Tech Lead
+
+default_size: 5
+base_focus: product_development
+goals:
+  - ship_on_time
+  - maintain_code_quality
+  - foster_innovation
+  - reduce_technical_debt
