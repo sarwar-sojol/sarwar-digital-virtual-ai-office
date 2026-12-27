@@ -121,7 +121,7 @@ class Executor:
         return self._router
 
     # ------------------------------------------------------------------
-    # Default QA gate: ask the router, pass on a non-empty response
+    # Default QA gate: ask the router, charge the run, pass on a real reply
     # ------------------------------------------------------------------
 
     def _default_qa_check(self, task_id: str, worktree_path: str, attempt: int) -> bool:
@@ -130,6 +130,13 @@ class Executor:
             f"verify the code changes under {worktree_path} pass review."
         )
         response = self.router.route_with_fallback(prompt, tier="fast")
+        # Enforce the per-run budget cap from the runner side: charge the
+        # tokens this QA call consumed. ``track_cost`` raises
+        # ``Exception("Budget exceeded")`` once the cap is reached, which the
+        # retry loop treats as a failed QA attempt (so an over-budget run
+        # consumes its retries and ends blocked instead of passing on the
+        # router's always-non-empty mock response).
+        self.router.track_cost(max(1, len(prompt) // 4), tier="fast")
         return bool(response and response.strip())
 
     # ------------------------------------------------------------------
@@ -169,28 +176,106 @@ class Executor:
         _git(self.repo_path, "branch", "-D", branch, check=False)
 
     # ------------------------------------------------------------------
+    # State-machine helpers (never let a rejection escape run_task)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _shortest_path(start: str, target: str) -> list:
+        """Breadth-first list of states to visit after ``start`` to reach
+        ``target`` along ``StateMachine.TRANSITIONS`` edges.
+
+        Excludes ``start`` itself; the last element is ``target``. Returns
+        ``[]`` when ``start == target`` or the target is unreachable.
+        """
+        if start == target:
+            return []
+        edges = StateMachine.TRANSITIONS
+        queue = [[start]]
+        seen = {start}
+        while queue:
+            path = queue.pop(0)
+            node = path[-1]
+            for nxt in edges.get(node, ()):
+                if nxt in seen:
+                    continue
+                if nxt == target:
+                    return (path + [nxt])[1:]
+                seen.add(nxt)
+                queue.append(path + [nxt])
+        return []
+
+    def _advance_to(self, task_id: str, target: str) -> str:
+        """Best-effort walk of ``task_id`` to ``target`` along the legal chain.
+
+        Applies one legal hop at a time, re-reading the current status before
+        each hop so the walk adapts if another worker concurrently advances the
+        task. Every state-machine write is guarded: a rejection (illegal
+        transition under a race, or an unreachable target) is swallowed so that
+        a ``ValueError`` can never propagate out of :meth:`run_task`. Returns
+        the status the task ended on.
+        """
+        sm = self.state_machine
+        # Bound the loop by the number of states so a malformed edge set
+        # can never spin forever.
+        for _ in range(len(StateMachine.TRANSITIONS)):
+            try:
+                current = sm.get_status(task_id)
+            except ValueError:
+                return target  # task vanished; nothing more we can do
+            if current == target:
+                return current
+            path = self._shortest_path(current, target)
+            if not path:
+                return current  # target unreachable; leave the task as-is
+            try:
+                sm.update_status(task_id, path[0])
+            except ValueError:
+                # State moved mid-flight or the hop was rejected; stop quietly
+                # and report where the task actually ended up.
+                return self._safe_status(sm, task_id)
+        return self._safe_status(sm, task_id)
+
+    @staticmethod
+    def _exists(sm, task_id: str) -> bool:
+        try:
+            sm.get_status(task_id)
+            return True
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _safe_status(sm, task_id: str) -> str:
+        try:
+            return sm.get_status(task_id)
+        except ValueError:
+            return ""
+
+    # ------------------------------------------------------------------
     # Run loop
     # ------------------------------------------------------------------
 
     def run_task(self, task_id: str) -> bool:
         """Run ``task_id`` in a sandboxed worktree; gate through QA.
 
-        Returns True when QA eventually passes within the retry budget,
-        False when all attempts fail (task left in "blocked").
+        Returns True when QA eventually passes within the retry and token
+        budgets (task left at "testing"), False when every attempt fails
+        (task left at "blocked"). ``run_task`` always returns a bool: a
+        state-machine rejection, a worktree conflict, or an exhausted LLM
+        budget is converted into a failed attempt or a best-effort terminal
+        transition -- never an escaping exception.
         """
         sm = self.state_machine
 
         # 1. Ensure the task exists: the first write MUST be "backlog".
-        try:
-            sm.get_status(task_id)
-        except ValueError:
-            sm.update_status(task_id, "backlog")
+        if not self._exists(sm, task_id):
+            try:
+                sm.update_status(task_id, "backlog")
+            except ValueError:
+                pass  # concurrently created; proceed with whatever status it has
 
-        # 2. Work is being prepared.
-        sm.update_status(task_id, "assigned")
-
-        # 3. Work is created inside the isolated worktree.
-        sm.update_status(task_id, "in_progress")
+        # 2 + 3. Walk backlog -> assigned -> in_progress (skips hops the task
+        # already made past). Guarded: never raises.
+        self._advance_to(task_id, "in_progress")
 
         self.attempts = 0
         passed = False
@@ -199,9 +284,13 @@ class Executor:
             self.attempts += 1
             worktree_path = None
             try:
+                # Enforce the per-run token budget before spending more work
+                # on a run that cannot pay for its QA call.
+                if self.router.get_remaining_budget() <= 0:
+                    raise Exception("Budget exceeded")
                 worktree_path = self._worktree_add(task_id)
                 passed = self.qa_check(task_id, worktree_path, self.attempts)
-            except Exception:  # noqa: BLE001 - any sandbox failure retries
+            except Exception:  # noqa: BLE001 - any QA/sandbox/budget failure retries
                 passed = False
             finally:
                 # Always tear the worktree down when the attempt ends, even
@@ -218,14 +307,13 @@ class Executor:
 
         if passed:
             # 4. QA passed -> code goes up for review, then into testing.
-            sm.update_status(task_id, "in_review")
-            sm.update_status(task_id, "testing")
+            #    Terminal state is "testing"; guarded walk never raises.
+            self._advance_to(task_id, "testing")
             return True
 
-        # 5. Retries exhausted -> block the task for a human. The chain only
-        # permits testing -> blocked, so walk the intermediate states first
-        # (never skipping a state).
-        sm.update_status(task_id, "in_review")
-        sm.update_status(task_id, "testing")
-        sm.update_status(task_id, "blocked")
+        # 5. Retries exhausted -> block the task for a human. Walk the chain
+        #    through in_review/testing to blocked (no state skipped). Guarded:
+        #    a concurrent advance that makes the walk unreachable still cannot
+        #    leak a ValueError -- run_task returns False regardless.
+        self._advance_to(task_id, "blocked")
         return False

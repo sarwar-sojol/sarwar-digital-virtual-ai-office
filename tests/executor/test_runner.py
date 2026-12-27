@@ -253,5 +253,103 @@ def test_default_qa_check_passes_via_router(repo, sm):
     assert executor.attempts == 1
 
 
+# ---------------------------------------------------------------------------
+# Finding 1: the QA gate must enforce the LLM budget cap per run
+# ---------------------------------------------------------------------------
+
+def test_exhausted_budget_fails_run(repo, sm):
+    """An exhausted router budget must fail the run (blocked / False), not pass.
+
+    The default ``qa_check`` routes through ``LLMRouter``, whose ``route`` /
+    ``route_with_fallback`` never charge themselves. The runner must gate on
+    the remaining budget (and/or charge ``track_cost``) so an over-budget run
+    consumes its retries and lands the task in "blocked" instead of passing on
+    the router's always-non-empty mock response.
+    """
+    from backend.engine.router import LLMRouter
+    from backend.executor.runner import Executor
+
+    router = LLMRouter(budget_cap=10)
+    router.total_spent = 10  # exhaust before the run -> remaining == 0
+
+    executor = Executor(repo_path=repo, state_machine=sm, router=router)
+
+    assert executor.run_task("task-nobudget") is False
+    assert sm.get_status("task-nobudget") == "blocked"
+    # Every attempt was consumed; none produced a passing QA verdict.
+    assert executor.attempts == executor.max_retries
+    assert router.get_remaining_budget() == 0
+
+
+def test_default_qa_check_charges_router(repo, sm):
+    """A passing default QA run records cost against the router budget."""
+    from backend.engine.router import LLMRouter
+    from backend.executor.runner import Executor
+
+    router = LLMRouter(budget_cap=1000)
+    before = router.get_remaining_budget()
+
+    executor = Executor(repo_path=repo, state_machine=sm, router=router)
+    assert executor.run_task("task-charge") is True
+
+    after = router.get_remaining_budget()
+    assert after < before          # the QA call's tokens were charged
+    assert router.total_spent > 0
+
+
+# ---------------------------------------------------------------------------
+# Finding 2: state-machine rejections must never escape run_task
+# ---------------------------------------------------------------------------
+
+def test_rejecting_state_machine_still_returns_false_and_blocks(repo, tmp_path):
+    """A concurrent run advancing the task must not make run_task raise.
+
+    The task has already been advanced to "testing" (as a concurrent worker
+    would), so the executor's normal ``in_progress -> in_review`` terminal step
+    is an illegal transition that the real state machine rejects. run_task must
+    swallow that rejection, still drive the task to its documented terminal
+    state ("blocked" on retry exhaustion), and return a bool -- never let a
+    ValueError escape.
+    """
+    from backend.executor.runner import Executor
+
+    sm = StateMachine(db_path=str(tmp_path / "race_state.db"))
+    for status in ("backlog", "assigned", "in_progress", "in_review", "testing"):
+        sm.update_status("task-race", status)
+
+    executor = Executor(
+        repo_path=repo,
+        state_machine=sm,
+        qa_check=lambda tid, wt, a: False,  # QA keeps failing -> exhaustion
+    )
+
+    # Without the guard this raises:
+    #   ValueError: Invalid transition from testing to in_review
+    assert executor.run_task("task-race") is False
+    assert sm.get_status("task-race") == "blocked"
+    assert executor.attempts == executor.max_retries
+
+
+def test_rejecting_state_machine_still_returns_true_and_testing(repo, tmp_path):
+    """Symmetric guarantee on the success path: a rejection must not leak."""
+    from backend.executor.runner import Executor
+
+    sm = StateMachine(db_path=str(tmp_path / "race_ok.db"))
+    for status in ("backlog", "assigned", "in_progress", "in_review"):
+        sm.update_status("task-race-ok", status)
+
+    # Task already at "in_review"; the executor's in_review step is illegal but
+    # the subsequent testing step is legal, so the run still completes cleanly.
+    executor = Executor(
+        repo_path=repo,
+        state_machine=sm,
+        qa_check=lambda tid, wt, a: True,
+    )
+
+    assert executor.run_task("task-race-ok") is True
+    assert sm.get_status("task-race-ok") == "testing"
+    assert executor.attempts == 1
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
