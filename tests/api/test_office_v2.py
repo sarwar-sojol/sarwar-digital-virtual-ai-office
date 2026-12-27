@@ -537,3 +537,119 @@ def test_openai_driver_multi_turn_code_and_merge_on_approve(office, monkeypatch)
     assert (repo / "hello.txt").read_text(encoding="utf-8") == "Hello from AI Office!\n"
 
 
+
+
+def test_workspace_tools_schemas_primer_and_syntax(tmp_path):
+    from backend.executor.workspace_tools import (
+        build_repo_primer,
+        check_syntax,
+        extract_tool_calls,
+        get_openai_tools,
+    )
+
+    # 1. OpenAI tool schemas
+    code_tools = get_openai_tools("code", has_tests=True)
+    names = {t["function"]["name"] for t in code_tools}
+    assert {"list_files", "search_text", "read_file", "write_file", "edit_file", "run_tests", "finish"} <= names
+
+    review_tools = get_openai_tools("review", has_tests=False)
+    rev_names = {t["function"]["name"] for t in review_tools}
+    assert "write_file" not in rev_names
+    assert "finish" in rev_names
+
+    # 2. Native tool_calls ID preservation
+    msg = {
+        "tool_calls": [
+            {
+                "id": "call_abc123",
+                "function": {"name": "read_file", "arguments": '{"path": "app.py"}'},
+            }
+        ]
+    }
+    calls = extract_tool_calls("", msg)
+    assert calls == [{"tool": "read_file", "args": {"path": "app.py"}, "id": "call_abc123"}]
+
+    # 3. Repo primer
+    (tmp_path / "artisan").write_text("", encoding="utf-8")
+    (tmp_path / "routes").mkdir()
+    (tmp_path / "routes" / "web.php").write_text("<?php\nRoute::get('/', fn() => 'ok');\n", encoding="utf-8")
+    primer = build_repo_primer(str(tmp_path))
+    assert "Laravel / PHP" in primer
+    assert "routes/web.php" in primer
+
+    # 4. Syntax check (Python & JSON)
+    good_py = tmp_path / "ok.py"
+    good_py.write_text("x = 1 + 2\n", encoding="utf-8")
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{broken", encoding="utf-8")
+    ok, err = check_syntax(str(tmp_path), ["ok.py", "bad.json"])
+    assert not ok
+    assert "bad.json" in err
+    ok2, _ = check_syntax(str(tmp_path), ["ok.py"])
+    assert ok2
+
+
+def test_compact_messages_and_probe_models_endpoint(office, monkeypatch):
+    from backend.executor.drivers import _compact_messages
+
+    long_obs = "A" * 1000
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "calling tool"},
+        {"role": "tool", "tool_call_id": "1", "content": long_obs},
+        *[{"role": "user", "content": f"tail {i}"} for i in range(6)],
+    ]
+    compacted = _compact_messages(msgs, keep_tail=6)
+    assert len(compacted) == len(msgs)
+    assert "compacted" in compacted[3]["content"]
+    assert compacted[0]["content"] == "sys"
+    assert compacted[-1]["content"] == "tail 5"
+
+    async def fake_probe(base_url, api_key):
+        return {
+            "ok": True,
+            "results": [{"model": "claude-sonnet-4-5", "ok": True, "status": 200, "latency_ms": 120, "error": None}],
+            "recommended": {
+                "api_model": "claude-sonnet-4-5",
+                "api_model_powerful": "claude-sonnet-4-5",
+                "api_model_balanced": "claude-sonnet-4-5",
+                "api_model_fast": "claude-sonnet-4-5",
+            },
+            "error": None,
+        }
+
+    monkeypatch.setattr("backend.api.main.probe_openai_models", fake_probe)
+    client, _, _, _ = office
+    resp = client.post("/office/drivers/test-models", json={})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["recommended"]["api_model_powerful"] == "claude-sonnet-4-5"
+
+
+def test_cancel_task_and_recover_orphaned_runs(office):
+    import asyncio
+
+    client, store, orch, _ = office
+    proj = store.create_project("TestERP", "", "", "demo")
+    t1 = store.create_task("t-stuck-1", "Stuck task", "desc", project_id=proj["id"], assignee_agent_id="be-1")
+    store.transition_task(t1["task_id"], "assigned")
+    store.transition_task(t1["task_id"], "in_progress")
+    store.update_agent("be-1", state="coding", status_text="Working", current_task_id=t1["task_id"])
+
+    recovered = asyncio.run(orch.recover_orphaned_runs())
+    assert recovered == 1
+    assert store.get_task(t1["task_id"])["status"] == "needs_human"
+    assert store.get_agent("be-1")["state"] == "idle"
+
+    t2 = store.create_task("t-cancel-2", "Cancel me", "desc", project_id=proj["id"], assignee_agent_id="fe-1")
+    store.transition_task(t2["task_id"], "assigned")
+    store.transition_task(t2["task_id"], "in_progress")
+    resp = client.post(f"/office/tasks/{t2['task_id']}/cancel")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "needs_human"
+    assert "Cancelled" in resp.json()["handover_summary"]
+
+    not_found = client.post("/office/tasks/does-not-exist/cancel")
+    assert not_found.status_code == 404

@@ -116,6 +116,34 @@ export default function SideDrawer({
     }
   };
 
+  const handleCancel = async (taskId: string) => {
+    setBusyAction(true);
+    setActionError(null);
+    try {
+      await officeApi.cancelTask(taskId);
+      setActionMsg(`Stopped task ${taskId}`);
+      onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleQuickRetry = async (taskId: string) => {
+    setBusyAction(true);
+    setActionError(null);
+    try {
+      await officeApi.resumeTask(taskId, "Retry requested by Sojol", true);
+      setActionMsg(`Retrying task ${taskId}`);
+      onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const handleApprove = async (taskId: string, merge = false) => {
     setBusyAction(true);
     setActionError(null);
@@ -424,15 +452,31 @@ export default function SideDrawer({
                 const assigneeLabel = t.assignee_agent_id
                   ? agentRoleMap[t.assignee_agent_id] ?? t.assignee_agent_id
                   : null;
+                const liveLogs =
+                  t.logs && t.logs.length > 0
+                    ? t.logs
+                    : t.assignee_agent_id
+                    ? agentLogs[t.assignee_agent_id] ?? []
+                    : [];
+                const latestLog = liveLogs.length > 0 ? liveLogs[liveLogs.length - 1] : "";
+                const isRunning = ["in_progress", "in_review", "testing"].includes(t.status);
+                const isPaused = ["needs_human", "blocked"].includes(t.status);
                 return (
-                  <button
+                  <div
                     key={t.task_id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => {
                       onSelectTask(t.task_id);
                       onTabChange("handover");
                     }}
-                    className="block w-full rounded-lg border border-gather-line bg-gather-raised/60 p-2.5 text-left transition hover:border-gather-accentHover"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        onSelectTask(t.task_id);
+                        onTabChange("handover");
+                      }
+                    }}
+                    className="block w-full cursor-pointer rounded-lg border border-gather-line bg-gather-raised/60 p-2.5 text-left transition hover:border-gather-accentHover"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[11px] text-gather-muted">
@@ -447,11 +491,46 @@ export default function SideDrawer({
                       </span>
                     </div>
                     <p className="mt-1 font-medium text-slate-100">{t.title}</p>
-                    <p className="mt-1 text-[11px] text-gather-muted">
-                      Tries: {t.retry_count}/{t.max_retries}
-                      {assigneeLabel ? ` · ${assigneeLabel}` : ""}
-                    </p>
-                  </button>
+                    {latestLog && (
+                      <p className="mt-1 truncate rounded bg-black/40 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                        {latestLog}
+                      </p>
+                    )}
+                    <div className="mt-1.5 flex items-center justify-between gap-2">
+                      <p className="text-[11px] text-gather-muted">
+                        Tries: {t.retry_count}/{t.max_retries}
+                        {assigneeLabel ? ` · ${assigneeLabel}` : ""}
+                      </p>
+                      <div className="flex gap-1">
+                        {isRunning && (
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCancel(t.task_id);
+                            }}
+                            className="rounded border border-rose-500/60 bg-rose-950/60 px-2 py-0.5 text-[10px] font-semibold text-rose-200 hover:bg-rose-800/80 disabled:opacity-50"
+                          >
+                            Stop
+                          </button>
+                        )}
+                        {isPaused && (
+                          <button
+                            type="button"
+                            disabled={busyAction}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleQuickRetry(t.task_id);
+                            }}
+                            className="rounded border border-sky-500/60 bg-sky-950/60 px-2 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-800/80 disabled:opacity-50"
+                          >
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 );
               })
             )}
@@ -595,6 +674,18 @@ export default function SideDrawer({
                     <pre className="max-h-28 overflow-auto rounded bg-black/70 p-2 font-mono text-[11px] text-cyan-200">
                       {selectedTask.test_output}
                     </pre>
+                  </div>
+                )}
+                {["in_progress", "in_review", "testing"].includes(selectedTask.status) && (
+                  <div className="flex gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => void handleCancel(selectedTask.task_id)}
+                      className="rounded border border-rose-500/60 bg-rose-950/60 px-3 py-1.5 font-semibold text-rose-200 hover:bg-rose-800/80 disabled:opacity-50"
+                    >
+                      ■ Stop Task
+                    </button>
                   </div>
                 )}
                 {selectedTask.status === "done" && (

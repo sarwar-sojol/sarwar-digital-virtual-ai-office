@@ -19,13 +19,20 @@ import json
 import os
 import shlex
 import shutil
+import time
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlparse
 
 import httpx
 
-from backend.executor.workspace_tools import WorkspaceToolset, extract_tool_calls
+from backend.executor.workspace_tools import (
+    WorkspaceToolset,
+    build_repo_primer,
+    check_syntax,
+    extract_tool_calls,
+    get_openai_tools,
+)
 
 LogCallback = Callable[[str], Awaitable[None]]
 
@@ -246,6 +253,136 @@ async def fetch_openai_models(base_url: str, api_key: str, timeout: int = 15) ->
         return {"ok": False, "models": [], "error": str(exc)}
 
 
+_PRIORITY_PROBE_MODELS = [
+    "claude-sonnet-4-5",
+    "claude-opus-4-5",
+    "gpt-4.1",
+    "gpt-4.1-mini",
+    "gpt-4o",
+    "gpt-4o-mini",
+    "deepseek-v4-pro",
+    "deepseek-v4-flash",
+    "qwen3-coder",
+    "gemini-2.5-flash",
+    "auto",
+]
+
+
+async def probe_openai_models(base_url: str, api_key: str, timeout: float = 12.0) -> dict:
+    """Concurrently probe candidate models and recommend best tiers."""
+    fetched = await fetch_openai_models(base_url, api_key, timeout=int(max(5, timeout)))
+    if not fetched.get("ok"):
+        return {
+            "ok": False,
+            "results": [],
+            "recommended": {},
+            "error": fetched.get("error") or "Could not fetch models.",
+        }
+
+    available: list[str] = fetched.get("models") or []
+    avail_set = set(available)
+    candidates = [m for m in _PRIORITY_PROBE_MODELS if m in avail_set][:10]
+    if not candidates:
+        candidates = available[:6]
+
+    url = validate_api_base_url((base_url or "http://127.0.0.1:31415/v1").strip())
+    headers = {"Content-Type": "application/json"}
+    if (api_key or "").strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    async def _probe_one(client: httpx.AsyncClient, model: str) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply OK"}],
+            "max_tokens": 6,
+        }
+        try:
+            resp = await client.post(f"{url}/chat/completions", json=payload, headers=headers)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            ok = 200 <= resp.status_code < 300
+            return {
+                "model": model,
+                "ok": ok,
+                "status": resp.status_code,
+                "latency_ms": latency_ms,
+                "error": None if ok else f"HTTP {resp.status_code}",
+            }
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return {
+                "model": model,
+                "ok": False,
+                "status": 0,
+                "latency_ms": latency_ms,
+                "error": str(exc)[:80],
+            }
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        results = list(await asyncio.gather(*(_probe_one(client, m) for m in candidates)))
+
+    passing = [r for r in results if r["ok"]]
+    recommended: dict[str, str] = {}
+    if passing:
+        passing_names = {r["model"] for r in passing}
+        fastest = min(passing, key=lambda r: r["latency_ms"])["model"]
+
+        powerful = next(
+            (
+                m
+                for m in (
+                    "claude-sonnet-4-5",
+                    "claude-opus-4-5",
+                    "gpt-4.1",
+                    "deepseek-v4-pro",
+                    "gpt-4o",
+                )
+                if m in passing_names
+            ),
+            fastest,
+        )
+        balanced = next(
+            (
+                m
+                for m in ("gpt-4.1-mini", "gpt-4o-mini", "claude-sonnet-4-5")
+                if m in passing_names
+            ),
+            fastest,
+        )
+        recommended = {
+            "api_model": powerful,
+            "api_model_powerful": powerful,
+            "api_model_balanced": balanced,
+            "api_model_fast": fastest,
+        }
+
+    return {
+        "ok": True,
+        "results": results,
+        "recommended": recommended,
+        "error": None if passing else "No tested models returned HTTP 200.",
+    }
+
+
+def _compact_messages(messages: list[dict[str, Any]], keep_tail: int = 6) -> list[dict[str, Any]]:
+    """Compact older bulky tool outputs to prevent O(N^2) prompt growth."""
+    if len(messages) <= 2 + keep_tail:
+        return messages
+    head = messages[:2]
+    tail = messages[-keep_tail:]
+    middle: list[dict[str, Any]] = []
+    for msg in messages[2:-keep_tail]:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role in ("tool", "user") and isinstance(content, str) and len(content) > 600:
+            middle.append(
+                {**msg, "content": content[:450] + "\n...[earlier tool output compacted]..."}
+            )
+        else:
+            middle.append(msg)
+    return head + middle + tail
+
+
 class OpenAICompatDriver:
     """Calls any OpenAI-compatible ``/chat/completions`` endpoint (incl. FreeLLMAPI).
 
@@ -362,18 +499,24 @@ class OpenAICompatDriver:
         client: httpx.AsyncClient,
         headers: dict[str, str],
         candidates: list[str],
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         on_log: LogCallback,
+        *,
+        tools: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[bool, dict, str, int, str]:
-        """Post chat completion with tier fallback. Returns (ok, msg_obj, content, tokens, error)."""
+        """Post chat completion with tier fallback and optional native tool calling."""
         last_error = "No models configured."
         for idx, model in enumerate(candidates):
             await on_log(f"Routing via {self.base_url} → model '{model}'...")
-            payload = {
+            payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
                 "temperature": 0.2,
             }
+            use_tools_for_call = bool(tools)
+            if use_tools_for_call:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
             try:
                 resp = None
                 for retry_idx in range(2):
@@ -387,6 +530,18 @@ class OpenAICompatDriver:
                             f"Transient HTTP {resp.status_code} on '{model}', retrying in 0.5s..."
                         )
                         await asyncio.sleep(0.5)
+                        continue
+                    if (
+                        use_tools_for_call
+                        and resp.status_code in (400, 422)
+                        and retry_idx == 0
+                    ):
+                        await on_log(
+                            f"Model '{model}' rejected native tools (HTTP {resp.status_code}); retrying with JSON prompt mode..."
+                        )
+                        payload.pop("tools", None)
+                        payload.pop("tool_choice", None)
+                        use_tools_for_call = False
                         continue
                     break
                 assert resp is not None
@@ -455,23 +610,32 @@ class OpenAICompatDriver:
                 tokens_used=tokens,
             )
 
-        max_steps = 18 if stage == "code" else (6 if stage == "plan" else 5)
+        max_steps = 30 if stage == "code" else (8 if stage == "plan" else 6)
         toolset = WorkspaceToolset(
             cwd,
             allow_writes=(stage == "code"),
             test_command=test_command if stage == "code" else "",
         )
-        messages = [
+        initial_prompt = prompt
+        if stage in ("plan", "code"):
+            primer = build_repo_primer(cwd)
+            if primer:
+                initial_prompt = f"{primer}\n\n=== TASK ===\n{prompt}"
+
+        openai_tools = get_openai_tools(stage, has_tests=bool(test_command and stage == "code"))
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._tool_system_prompt(stage, system_prompt, test_command)},
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": initial_prompt},
         ]
         total_tokens = 0
         last_content = ""
+        nudge_sent = False
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             for step in range(1, max_steps + 1):
+                req_messages = _compact_messages(messages, keep_tail=6)
                 ok, msg_obj, content, tokens, err = await self._post_completion(
-                    client, headers, candidates, messages, on_log
+                    client, headers, candidates, req_messages, on_log, tools=openai_tools
                 )
                 total_tokens += tokens
                 if not ok:
@@ -507,11 +671,31 @@ class OpenAICompatDriver:
                         tokens_used=total_tokens,
                     )
 
-                messages.append({"role": "assistant", "content": content or json.dumps({"calls": calls})})
+                native_tool_calls = msg_obj.get("tool_calls") if isinstance(msg_obj, dict) else None
+                use_native_replies = bool(
+                    isinstance(native_tool_calls, list)
+                    and native_tool_calls
+                    and all(bool(c.get("id")) for c in calls)
+                )
+                if use_native_replies:
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": content or "",
+                            "tool_calls": native_tool_calls,
+                        }
+                    )
+                else:
+                    messages.append(
+                        {"role": "assistant", "content": content or json.dumps({"calls": calls})}
+                    )
+
                 observations: list[str] = []
+                tool_replies: list[dict[str, Any]] = []
                 for call in calls:
                     tool_name = call["tool"]
                     args = call["args"]
+                    call_id = call.get("id")
                     if tool_name == "finish":
                         summary = str(args.get("summary") or "Completed.").strip()
                         if stage == "review":
@@ -524,6 +708,23 @@ class OpenAICompatDriver:
                                 summary=summary[:240],
                                 tokens_used=total_tokens,
                             )
+                        if stage == "code" and toolset.modified_files and step < max_steps:
+                            syn_ok, syn_msg = check_syntax(
+                                cwd, toolset.modified_files, test_command=test_command
+                            )
+                            if not syn_ok:
+                                err_obs = (
+                                    f"SYNTAX CHECK FAILED before finish. Fix these errors and retry finish:\n{syn_msg}"
+                                )
+                                await on_log(f"[Syntax] FAILED: {syn_msg[:180]}")
+                                if use_native_replies and call_id:
+                                    tool_replies.append(
+                                        {"role": "tool", "tool_call_id": call_id, "content": err_obs[:6000]}
+                                    )
+                                else:
+                                    observations.append(err_obs)
+                                continue
+                            await on_log("[Syntax] OK")
                         await on_log(f"[Finish] {summary[:220]}")
                         return AgentRunResult(
                             success=True,
@@ -539,9 +740,34 @@ class OpenAICompatDriver:
                     if tool_name == "run_tests":
                         first_line = obs.splitlines()[0] if obs else ""
                         await on_log(f"[Test] {first_line}")
-                    observations.append(f"Tool '{tool_name}' result:\n{obs[:6000]}")
+                    if use_native_replies and call_id:
+                        tool_replies.append(
+                            {"role": "tool", "tool_call_id": call_id, "content": obs[:6000]}
+                        )
+                    else:
+                        observations.append(f"Tool '{tool_name}' result:\n{obs[:6000]}")
 
-                messages.append({"role": "user", "content": "\n\n".join(observations)})
+                if use_native_replies:
+                    messages.extend(tool_replies)
+                elif observations:
+                    messages.append({"role": "user", "content": "\n\n".join(observations)})
+
+                if (
+                    stage == "code"
+                    and not nudge_sent
+                    and step >= int(max_steps * 0.6)
+                    and not toolset.modified_files
+                ):
+                    nudge_sent = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Reminder: you have used over 60% of your tool steps without modifying any files. "
+                                "Stop exploring and start implementing changes with write_file or edit_file now."
+                            ),
+                        }
+                    )
 
         summary = (
             f"Reached max tool steps ({max_steps}). Modified files: {', '.join(toolset.modified_files) or 'none'}."

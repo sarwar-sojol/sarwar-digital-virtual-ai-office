@@ -525,9 +525,44 @@ export function SettingsModal({
   const [models, setModels] = useState<string[]>([]);
   const [modelStatus, setModelStatus] = useState<string | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [testingModels, setTestingModels] = useState(false);
+  const [probeResults, setProbeResults] = useState<
+    Array<{
+      model: string;
+      ok: boolean;
+      status: number;
+      latency_ms: number;
+      error: string | null;
+    }>
+  >([]);
 
   const hasSavedMaskedKey =
     !clearSavedKey && settings.api_key.startsWith("••••") && settings.api_key.length > 0;
+
+  const runTestModels = async () => {
+    setTestingModels(true);
+    setModelStatus(null);
+    setErr(null);
+    try {
+      const res = await officeApi.testModels({
+        api_base_url: form.api_base_url,
+        api_key: newApiKey.trim() || undefined,
+      });
+      setProbeResults(res.results ?? []);
+      if (res.ok && res.recommended && Object.keys(res.recommended).length > 0) {
+        setForm((prev) => ({ ...prev, ...res.recommended }));
+        setModelStatus(
+          `Auto-picked best live models! Powerful: ${res.recommended.api_model_powerful ?? "-"}, Balanced: ${res.recommended.api_model_balanced ?? "-"}, Fast: ${res.recommended.api_model_fast ?? "-"}. Click Save.`
+        );
+      } else {
+        setModelStatus(res.error ?? "No working models found.");
+      }
+    } catch (error) {
+      setModelStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTestingModels(false);
+    }
+  };
 
   const loadModels = async () => {
     setFetchingModels(true);
@@ -666,13 +701,38 @@ export function SettingsModal({
               <button
                 type="button"
                 onClick={() => void loadModels()}
-                disabled={fetchingModels}
+                disabled={fetchingModels || testingModels}
                 className="shrink-0 rounded bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
               >
                 {fetchingModels ? "Loading…" : "Fetch Models"}
               </button>
+              <button
+                type="button"
+                onClick={() => void runTestModels()}
+                disabled={testingModels || fetchingModels}
+                className="shrink-0 rounded bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                {testingModels ? "Testing…" : "Test & Auto-Pick"}
+              </button>
             </div>
           </div>
+          {probeResults.length > 0 && (
+            <div className="flex flex-wrap gap-1 pt-1">
+              {probeResults.map((r) => (
+                <span
+                  key={r.model}
+                  title={r.error ?? `HTTP ${r.status}`}
+                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                    r.ok
+                      ? "border-emerald-500/40 bg-emerald-950/60 text-emerald-200"
+                      : "border-rose-500/40 bg-rose-950/50 text-rose-300"
+                  }`}
+                >
+                  {r.ok ? "✓" : "✗"} {r.model} ({r.latency_ms}ms)
+                </span>
+              ))}
+            </div>
+          )}
           {modelStatus && (
             <p className={`text-[11px] ${models.length > 0 ? "text-emerald-300" : "text-amber-300"}`}>
               {modelStatus}

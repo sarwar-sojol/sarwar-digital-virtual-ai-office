@@ -12,6 +12,7 @@ Adds:
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 import math
 from pathlib import Path
 from typing import Any, Optional
@@ -29,6 +30,7 @@ from backend.engine.store import OfficeStore
 from backend.executor.drivers import (
     detect_available_drivers,
     fetch_openai_models,
+    probe_openai_models,
     validate_api_base_url,
 )
 from backend.executor.orchestrator import OfficeOrchestrator
@@ -142,7 +144,17 @@ def create_app(
     demo_step_delay: float = 0.35,
 ) -> FastAPI:
     """Build the FastAPI app with lazy component initialization."""
-    app = FastAPI(title="Sarwar Digital — Virtual AI Office API")
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        # Recover orphaned tasks only when a database file already exists (preserve lazy-DB tests)
+        if defaults["store"] is not None or Path("state.db").exists() or Path("backend/state.db").exists():
+            try:
+                await get_orch().recover_orphaned_runs()
+            except Exception:
+                pass
+        yield
+
+    app = FastAPI(title="Sarwar Digital — Virtual AI Office API", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -268,6 +280,17 @@ def create_app(
         else:
             api_key = raw_key
         return await fetch_openai_models(base_url, api_key)
+
+    @app.post("/office/drivers/test-models")
+    async def test_driver_models(body: ModelsQueryBody = ModelsQueryBody()) -> dict:
+        settings = get_store().get_settings()
+        base_url = (body.api_base_url or settings.get("api_base_url") or "http://127.0.0.1:31415/v1").strip()
+        raw_key = (body.api_key or "").strip()
+        if not raw_key or raw_key.startswith("••••"):
+            api_key = (settings.get("api_key") or "").strip()
+        else:
+            api_key = raw_key
+        return await probe_openai_models(base_url, api_key)
 
     @app.get("/office/settings")
     def get_settings() -> dict:
@@ -486,6 +509,13 @@ def create_app(
             raise HTTPException(status_code=400, detail="Feedback is required")
         try:
             return await get_orch().request_changes(task_id, body.feedback)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/office/tasks/{task_id}/cancel")
+    async def cancel_office_task(task_id: str) -> dict:
+        try:
+            return await get_orch().cancel_task(task_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 

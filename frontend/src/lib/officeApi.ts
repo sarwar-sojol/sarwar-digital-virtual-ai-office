@@ -104,7 +104,7 @@ export interface OfficeSnapshot {
   escalations: Escalation[];
   settings: OfficeSettings;
   drivers: DriverStatus;
-  cost: { total_spent: number; remaining_budget: number };
+  cost: { total_spent: number; remaining_budget: number; total_tokens?: number };
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -178,10 +178,30 @@ export const officeApi = {
         body: JSON.stringify({ answer, retry }),
       }
     ),
+  cancelTask: (taskId: string) =>
+    req<OfficeTask>(`/office/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: "POST",
+    }),
   updateSettings: (body: Partial<OfficeSettings>) =>
     req<OfficeSettings>("/office/settings", { method: "PUT", body: JSON.stringify(body) }),
   fetchModels: (body: { api_base_url?: string; api_key?: string }) =>
     req<{ ok: boolean; models: string[]; error: string | null }>("/office/drivers/models", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  testModels: (body: { api_base_url?: string; api_key?: string }) =>
+    req<{
+      ok: boolean;
+      results: Array<{
+        model: string;
+        ok: boolean;
+        status: number;
+        latency_ms: number;
+        error: string | null;
+      }>;
+      recommended: Partial<OfficeSettings>;
+      error: string | null;
+    }>("/office/drivers/test-models", {
       method: "POST",
       body: JSON.stringify(body),
     }),

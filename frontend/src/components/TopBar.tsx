@@ -7,7 +7,7 @@ interface TopBarProps {
   onSelectProject: (id: string) => void;
   drivers: DriverStatus | null;
   alertCount: number;
-  cost: { total_spent: number; remaining_budget: number };
+  cost: { total_spent: number; remaining_budget: number; total_tokens?: number };
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   onOpenGiveWork: () => void;
@@ -59,7 +59,7 @@ export default function TopBar({
             />
             <span>{connected ? "Live" : "Reconnecting…"}</span>
             <span>·</span>
-            <span>{Math.round(cost.total_spent)} tok</span>
+            <span>{(cost.total_tokens ?? Math.round(cost.total_spent)).toLocaleString()} tok</span>
           </div>
         </div>
       </div>

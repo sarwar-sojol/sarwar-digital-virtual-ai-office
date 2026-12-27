@@ -74,6 +74,9 @@ export default function App() {
     ? messages.filter((m) => !m.project_id || m.project_id === activeProjectId)
     : messages;
   const alertCount = escalations.filter((e) => !e.resolved).length;
+  const activeAgents = agents.filter((a) =>
+    ["meeting", "coding", "reviewing", "testing"].includes(a.state)
+  );
 
   return (
     <div className="gather-text flex h-screen flex-col overflow-hidden bg-gather-bg text-slate-100">
@@ -99,6 +102,41 @@ export default function App() {
       {error && (
         <div className="border-b border-rose-700 bg-rose-950/70 px-4 py-1.5 text-xs text-rose-200">
           Backend connection error: {error}. Make sure uvicorn is running on port 8000 (or double-click <code>start_office.bat</code>).
+        </div>
+      )}
+
+      {activeAgents.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-emerald-500/30 bg-emerald-950/40 px-4 py-1.5 text-[11px] text-emerald-100">
+          <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+          <span className="font-semibold uppercase tracking-wide text-emerald-300">Live</span>
+          {activeAgents.slice(0, 3).map((ag) => {
+            const logs = agentLogs[ag.id] ?? [];
+            const lastLog = logs.length > 0 ? logs[logs.length - 1] : "";
+            return (
+              <button
+                key={ag.id}
+                type="button"
+                onClick={() => {
+                  setSelectedAgentId(ag.id);
+                  setDrawerTab("inspector");
+                  setDrawerOpen(true);
+                }}
+                className="flex max-w-[420px] items-center gap-1.5 truncate rounded-full border border-emerald-500/30 bg-gather-panel/80 px-2.5 py-0.5 text-left transition hover:border-emerald-400 hover:text-white"
+              >
+                <span className="font-bold text-emerald-200">{ag.role}</span>
+                <span className="text-gather-muted">•</span>
+                <span className="truncate text-slate-200">{ag.status_text}</span>
+                {lastLog && (
+                  <>
+                    <span className="text-gather-muted">•</span>
+                    <span className="truncate font-mono text-[10px] text-emerald-300/90">
+                      {lastLog.slice(0, 60)}
+                    </span>
+                  </>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
 

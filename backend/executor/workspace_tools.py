@@ -11,7 +11,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import py_compile
 import re
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
@@ -335,12 +339,17 @@ def extract_tool_calls(
                     args = parsed if isinstance(parsed, dict) else {}
                 except json.JSONDecodeError:
                     args = {}
-            native.append({"tool": name.strip(), "args": args})
+            entry: dict[str, Any] = {"tool": name.strip(), "args": args}
+            if tc.get("id"):
+                entry["id"] = str(tc["id"])
+            native.append(entry)
         if native:
             return native
 
     if not content:
         return []
+
+
 
     # 1. Check fenced ```json ... ``` blocks first
     for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", content, re.IGNORECASE):
@@ -370,3 +379,245 @@ def extract_tool_calls(
             return calls
         idx = max(brace + 1, end_idx)
     return []
+
+
+def get_openai_tools(stage: str, has_tests: bool = False) -> list[dict[str, Any]]:
+    """Return OpenAI function-calling tool schemas for the given stage."""
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files inside the repository workspace (relative path).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative directory path, default '.'."},
+                        "max_entries": {"type": "integer", "description": "Maximum files to return (default 160)."},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_text",
+                "description": "Search for a text or regex pattern across workspace files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search string or regex pattern."},
+                        "path": {"type": "string", "description": "Relative directory or file path."},
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a line range from a file inside the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Relative file path."},
+                        "start_line": {"type": "integer", "description": "1-indexed start line."},
+                        "end_line": {"type": "integer", "description": "1-indexed end line (inclusive)."},
+                    },
+                    "required": ["path"],
+                },
+            },
+        },
+    ]
+
+    if stage == "code":
+        tools.extend(
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "description": "Create or overwrite a file in the workspace with full content.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Relative file path."},
+                                "content": {"type": "string", "description": "Complete file contents."},
+                            },
+                            "required": ["path", "content"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "description": "Replace an exact snippet in an existing file.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Relative file path."},
+                                "target": {"type": "string", "description": "Exact existing text to replace."},
+                                "replacement": {"type": "string", "description": "Replacement text."},
+                            },
+                            "required": ["path", "target", "replacement"],
+                        },
+                    },
+                },
+            ]
+        )
+        if has_tests:
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "run_tests",
+                        "description": "Run the project's configured test command.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "filter_expr": {
+                                    "type": "string",
+                                    "description": "Optional test filter (e.g. ProductTest).",
+                                },
+                            },
+                        },
+                    },
+                }
+            )
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "finish",
+                    "description": "Finish the coding task after writing changes and checking syntax/tests.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "summary": {"type": "string", "description": "Concise summary of changes and test result."},
+                        },
+                        "required": ["summary"],
+                    },
+                },
+            }
+        )
+    elif stage == "review":
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "finish",
+                    "description": "Complete the code review with a verdict.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "verdict": {
+                                "type": "string",
+                                "enum": ["approve", "request_changes"],
+                                "description": "Approve or request changes.",
+                            },
+                            "summary": {"type": "string", "description": "Concise review summary."},
+                        },
+                        "required": ["verdict", "summary"],
+                    },
+                },
+            }
+        )
+    return tools
+
+
+def build_repo_primer(workspace_root: str) -> str:
+    """Build a compact read-only repo context primer to reduce initial exploration steps."""
+    root = Path(workspace_root)
+    if not root.is_dir():
+        return ""
+    stacks: list[str] = []
+    if (root / "artisan").is_file():
+        stacks.append("Laravel / PHP")
+    if (root / "package.json").is_file():
+        stacks.append("Node / JS")
+    if (root / "pyproject.toml").is_file() or (root / "requirements.txt").is_file():
+        stacks.append("Python")
+    stack_label = ", ".join(stacks) if stacks else "General"
+
+    ts = WorkspaceToolset(str(root), allow_writes=False)
+    files_list = ts.list_files(".", max_entries=60)
+    parts = [
+        f"=== REPO PRIMER ({stack_label}) ===",
+        "Top files:",
+        files_list,
+    ]
+    routes_file = root / "routes" / "web.php"
+    if routes_file.is_file():
+        try:
+            route_lines = routes_file.read_text(encoding="utf-8", errors="replace").splitlines()[:65]
+            numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(route_lines, start=1))
+            parts.append("=== routes/web.php (first 65 lines) ===\n" + numbered)
+        except OSError:
+            pass
+    primer = "\n\n".join(parts)
+    return primer[:2600]
+
+
+def _resolve_php_binary(test_command: str = "") -> Optional[str]:
+    cmd = (test_command or "").strip()
+    if cmd:
+        try:
+            tokens = shlex.split(cmd, posix=(os.name != "nt"))
+        except ValueError:
+            tokens = cmd.split()
+        for tok in tokens[:2]:
+            clean = tok.strip('"').strip("'")
+            if clean.lower().endswith(("php", "php.exe")) and os.path.isfile(clean):
+                return clean
+    return shutil.which("php")
+
+
+def check_syntax(
+    workspace_root: str,
+    modified_files: list[str],
+    test_command: str = "",
+) -> tuple[bool, str]:
+    """Run lightweight syntax checks on modified PHP, Python, and JSON files."""
+    root = Path(workspace_root).resolve()
+    errors: list[str] = []
+    php_bin = _resolve_php_binary(test_command)
+
+    for rel in modified_files:
+        try:
+            full = _resolve_safe_path(root, rel, for_write=False)
+        except ValueError:
+            continue
+        if not full.is_file():
+            continue
+        suffix = full.suffix.lower()
+        if suffix == ".php":
+            if not php_bin:
+                continue
+            try:
+                proc = subprocess.run(
+                    [php_bin, "-l", str(full)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "PHP syntax error").strip()
+                    errors.append(f"{rel}: {detail}")
+            except Exception as exc:
+                errors.append(f"{rel}: PHP lint failed ({exc})")
+        elif suffix == ".py":
+            try:
+                py_compile.compile(str(full), doraise=True)
+            except py_compile.PyCompileError as exc:
+                errors.append(f"{rel}: {exc.msg}")
+        elif suffix == ".json":
+            try:
+                json.loads(full.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"{rel}: invalid JSON ({exc})")
+
+    if errors:
+        return False, "\n".join(errors)
+    return True, "Syntax OK"

@@ -181,6 +181,10 @@ class OfficeOrchestrator:
         self.demo_step_delay = demo_step_delay
         self._listeners: list[EventListener] = []
         self._bg_tasks: set[asyncio.Task] = set()
+        self._project_locks: dict[str, asyncio.Lock] = {}
+        self._running_task_futures: dict[str, asyncio.Task] = {}
+        self._cancelled_tasks: set[str] = set()
+        self.total_tokens_used: int = 0
 
     # ------------------------------------------------------------------
     # WebSocket pub/sub
@@ -266,6 +270,7 @@ class OfficeOrchestrator:
             "cost": {
                 "total_spent": self.router.total_spent,
                 "remaining_budget": self.router.get_remaining_budget(),
+                "total_tokens": self.total_tokens_used,
             },
         }
 
@@ -319,10 +324,12 @@ class OfficeOrchestrator:
     def _charge_tokens(self, tokens: int, tier: str = "balanced") -> None:
         if tokens <= 0:
             return
+        self.total_tokens_used += max(0, int(tokens))
         try:
-            self.router.track_cost(tokens, tier=tier)
+            # Scale raw tokens to per-1k units so budget_cap=1000 represents ~1M fast-equiv tokens
+            self.router.track_cost(round(tokens / 1000.0, 4), tier=tier)
         except Exception:
-            # Keep office alive if demo budget cap is hit; UI shows remaining=0.
+            # Keep office alive if budget cap is hit; UI shows remaining=0.
             pass
 
     def _prepare_workspace(
@@ -508,7 +515,25 @@ class OfficeOrchestrator:
         )
 
     async def run_brief(self, project_id: str, requirement: str) -> list[dict[str, Any]]:
-        """Decompose Sojol's requirement and run all tasks autonomously."""
+        """Decompose Sojol's requirement and run all tasks autonomously (FIFO per project)."""
+        project = self.store.get_project(project_id)
+        if not project:
+            raise ValueError(f"Project {project_id} does not exist")
+
+        lock = self._project_locks.setdefault(project_id, asyncio.Lock())
+        if lock.locked():
+            await self._post_message(
+                from_agent="System",
+                to_agent="team",
+                msg_type="plan",
+                content=f"Queued new brief for project {project['name']} (waiting for active sprint to finish).",
+                project_id=project_id,
+            )
+
+        async with lock:
+            return await self._run_brief_locked(project_id, requirement)
+
+    async def _run_brief_locked(self, project_id: str, requirement: str) -> list[dict[str, Any]]:
         project = self.store.get_project(project_id)
         if not project:
             raise ValueError(f"Project {project_id} does not exist")
@@ -642,6 +667,7 @@ class OfficeOrchestrator:
             {
                 "total_spent": self.router.total_spent,
                 "remaining_budget": self.router.get_remaining_budget(),
+                "total_tokens": self.total_tokens_used,
             },
         )
         return results
@@ -682,235 +708,267 @@ class OfficeOrchestrator:
         diff_text = ""
         test_output = ""
         escalate_now = False
+        current_coro_task = asyncio.current_task()
+        if current_coro_task is not None:
+            self._running_task_futures[tid] = current_coro_task
 
-        while attempt < max_retries:
-            attempt += 1
-            self.store.update_task_fields(tid, retry_count=attempt)
-            if self.store.sm.get_status(tid) != "in_progress":
-                task = self.store.transition_task(tid, "in_progress")
-                await self.broadcast("task_updated", task)
+        try:
+            while attempt < max_retries:
+                if tid in self._cancelled_tasks:
+                    return self.store.get_task(tid) or task
+                # Reload live settings before every attempt so model switches apply immediately
+                settings = self.store.get_settings()
+                fresh_project = self.store.get_project(project["id"])
+                if fresh_project:
+                    project = fresh_project
+                driver_mode = project.get("driver_mode") or settings.get("default_driver", "demo")
+                agent_driver_val = (assignee or {}).get("driver", "auto")
+                effective_mode = driver_mode if driver_mode and driver_mode != "auto" else agent_driver_val
+                if effective_mode == "auto":
+                    effective_mode = detect_available_drivers(settings)["resolved_mode"]
 
-            # Coding stage (keep employee in their home department)
-            home_room = self._home_room_for_agent(assignee)
-            await self._set_agent(
-                coder_id,
-                state="coding",
-                status_text=f"Working on {tid} (try {attempt})",
-                room=home_room,
-                current_task_id=tid,
-            )
-            coder_driver = build_driver(driver_mode, settings, assignee, step_delay=self.demo_step_delay)
-            code_prompt = task["description"]
-            if last_feedback:
-                code_prompt += f"\n\nFix feedback from previous attempt:\n{last_feedback}"
+                attempt += 1
+                self.store.update_task_fields(tid, retry_count=attempt)
+                if self.store.sm.get_status(tid) != "in_progress":
+                    task = self.store.transition_task(tid, "in_progress")
+                    await self.broadcast("task_updated", task)
 
-            code_res = await coder_driver.run(
-                code_prompt,
-                cwd=workspace,
-                system_prompt=assignee["system_prompt"] if assignee else "",
-                on_log=lambda line: self._log(tid, coder_id, line),
-                stage="code",
-                task_id=tid,
-                task_title=task["title"],
-                requirement=requirement,
-                attempt=attempt,
-                agent_name=coder_name,
-                agent_role=coder_role,
-                test_command=test_cmd,
-            )
-            self._charge_tokens(code_res.tokens_used, tier="powerful")
-
-            diff_text = _capture_git_diff(workspace) if is_worktree else ""
-            if code_res.success and not diff_text:
-                if effective_mode == "demo":
-                    deliverable_dir = os.path.join(workspace, "virtual_office_deliverables")
-                    os.makedirs(deliverable_dir, exist_ok=True)
-                    deliverable_path = os.path.join(deliverable_dir, f"{tid}.md")
-                    if not os.path.exists(deliverable_path) or is_worktree:
-                        body = (code_res.output or code_res.summary or "Completed.").strip()
-                        with open(deliverable_path, "w", encoding="utf-8") as fh:
-                            fh.write(
-                                f"# {task['title']}\n\n"
-                                f"- **Task ID:** `{tid}`\n"
-                                f"- **Owner:** {coder_name} ({coder_role})\n"
-                                f"- **Attempt:** {attempt}\n\n"
-                                f"{body}\n"
-                            )
-                    if is_worktree:
-                        diff_text = _capture_git_diff(workspace)
-                elif is_worktree:
-                    last_feedback = (
-                        "No files were created or modified in the workspace. "
-                        "You MUST use write_file or edit_file to implement actual code changes."
-                    )
-                    await self._post_message(
-                        from_agent=coder_name,
-                        to_agent="team",
-                        msg_type="error",
-                        content=f"Attempt {attempt} produced no file edits on {tid}; retrying.",
-                        project_id=project["id"],
-                        task_id=tid,
-                    )
-                    continue
-            if not diff_text and code_res.output:
-                diff_text = f"# Sandbox output (non-git workspace)\n{code_res.output[:2000]}"
-            self.store.update_task_fields(tid, diff_text=diff_text)
-
-            if not code_res.success:
-                last_feedback = code_res.error or code_res.summary
-                await self._post_message(
-                    from_agent=coder_name,
-                    to_agent="team",
-                    msg_type="error",
-                    content=f"Attempt {attempt} hit an error on {tid}: {last_feedback}",
-                    project_id=project["id"],
-                    task_id=tid,
-                )
-                continue
-
-            # Review stage
-            task = self.store.transition_task(tid, "in_review")
-            await self.broadcast("task_updated", task)
-            rev_id = reviewer["id"] if reviewer else coder_id
-            rev_name = reviewer["name"] if reviewer else "Reviewer"
-            if reviewer:
+                # Coding stage (keep employee in their home department)
+                home_room = self._home_room_for_agent(assignee)
                 await self._set_agent(
-                    rev_id,
-                    state="reviewing",
-                    status_text=f"Reviewing {tid}",
-                    room="engineering",
+                    coder_id,
+                    state="coding",
+                    status_text=f"Working on {tid} (try {attempt})",
+                    room=home_room,
                     current_task_id=tid,
                 )
-            rev_driver = build_driver(driver_mode, settings, reviewer, step_delay=self.demo_step_delay)
-            rev_res = await rev_driver.run(
-                f"Review this git diff for task '{task['title']}':\n\n{diff_text[:4000]}",
-                cwd=workspace,
-                system_prompt=reviewer["system_prompt"] if reviewer else "",
-                on_log=lambda line: self._log(tid, rev_id, line),
-                stage="review",
-                task_id=tid,
-                task_title=task["title"],
-                requirement=requirement,
-                attempt=attempt,
-                diff_text=diff_text,
-                agent_name=rev_name,
-                agent_role="Reviewer",
-            )
-            self._charge_tokens(rev_res.tokens_used, tier="balanced")
-            await self._post_message(
-                from_agent=rev_name,
-                to_agent=coder_name,
-                msg_type="review",
-                content=rev_res.summary,
-                project_id=project["id"],
-                task_id=tid,
-            )
-            if reviewer:
-                await self._set_agent(rev_id, state="idle", status_text="Ready", room="engineering")
+                coder_driver = build_driver(driver_mode, settings, assignee, step_delay=self.demo_step_delay)
+                code_prompt = task["description"]
+                if last_feedback:
+                    code_prompt += f"\n\nFix feedback from previous attempt:\n{last_feedback}"
 
-            if not rev_res.success:
-                last_feedback = rev_res.summary
-                continue
-
-            # QA Testing stage
-            task = self.store.transition_task(tid, "testing")
-            await self.broadcast("task_updated", task)
-            qa_id = qa["id"] if qa else coder_id
-            qa_name = qa["name"] if qa else "QA"
-            if qa:
-                await self._set_agent(
-                    qa_id,
-                    state="testing",
-                    status_text=f"Testing {tid}",
-                    room="qa_lab",
-                    current_task_id=tid,
-                )
-
-            test_cmd = (project.get("test_command") or "").strip()
-            if test_cmd and driver_mode != "demo":
-                qa_ok, test_output = await self._run_test_command(test_cmd, workspace, tid, qa_id)
-                qa_summary = "Automated test suite passed." if qa_ok else "Automated test suite failed."
-            else:
-                qa_driver = build_driver(driver_mode, settings, qa, step_delay=self.demo_step_delay)
-                qa_res = await qa_driver.run(
-                    f"Run QA verification for '{task['title']}'.",
+                code_res = await coder_driver.run(
+                    code_prompt,
                     cwd=workspace,
-                    system_prompt=qa["system_prompt"] if qa else "",
-                    on_log=lambda line: self._log(tid, qa_id, line),
-                    stage="qa",
+                    system_prompt=assignee["system_prompt"] if assignee else "",
+                    on_log=lambda line: self._log(tid, coder_id, line),
+                    stage="code",
                     task_id=tid,
                     task_title=task["title"],
                     requirement=requirement,
                     attempt=attempt,
-                    agent_name=qa_name,
-                    agent_role="QA",
+                    agent_name=coder_name,
+                    agent_role=coder_role,
+                    test_command=test_cmd,
                 )
-                self._charge_tokens(qa_res.tokens_used, tier="fast")
-                qa_ok = qa_res.success
-                test_output = qa_res.output
-                qa_summary = qa_res.summary
-                if qa_res.data and qa_res.data.get("escalate"):
-                    escalate_now = True
+                if tid in self._cancelled_tasks:
+                    return self.store.get_task(tid) or task
+                self._charge_tokens(code_res.tokens_used, tier="powerful")
 
-            self.store.update_task_fields(tid, test_output=test_output)
-            await self._post_message(
-                from_agent=qa_name,
-                to_agent=coder_name,
-                msg_type="qa",
-                content=qa_summary,
-                project_id=project["id"],
-                task_id=tid,
-            )
-            if qa:
-                await self._set_agent(qa_id, state="idle", status_text="Ready", room="qa_lab")
+                diff_text = _capture_git_diff(workspace) if is_worktree else ""
+                if code_res.success and not diff_text:
+                    if effective_mode == "demo":
+                        deliverable_dir = os.path.join(workspace, "virtual_office_deliverables")
+                        os.makedirs(deliverable_dir, exist_ok=True)
+                        deliverable_path = os.path.join(deliverable_dir, f"{tid}.md")
+                        if not os.path.exists(deliverable_path) or is_worktree:
+                            body = (code_res.output or code_res.summary or "Completed.").strip()
+                            with open(deliverable_path, "w", encoding="utf-8") as fh:
+                                fh.write(
+                                    f"# {task['title']}\n\n"
+                                    f"- **Task ID:** `{tid}`\n"
+                                    f"- **Owner:** {coder_name} ({coder_role})\n"
+                                    f"- **Attempt:** {attempt}\n\n"
+                                    f"{body}\n"
+                                )
+                        if is_worktree:
+                            diff_text = _capture_git_diff(workspace)
+                    elif is_worktree:
+                        last_feedback = (
+                            "No files were created or modified in the workspace. "
+                            "You MUST use write_file or edit_file to implement actual code changes."
+                        )
+                        await self._post_message(
+                            from_agent=coder_name,
+                            to_agent="team",
+                            msg_type="error",
+                            content=f"Attempt {attempt} produced no file edits on {tid}; retrying.",
+                            project_id=project["id"],
+                            task_id=tid,
+                        )
+                        continue
+                if not diff_text and code_res.output:
+                    diff_text = f"# Sandbox output (non-git workspace)\n{code_res.output[:2000]}"
+                self.store.update_task_fields(tid, diff_text=diff_text)
 
-            if qa_ok:
-                committed = False
-                if is_worktree:
-                    committed, commit_diff = self._commit_worktree_changes(workspace, tid, task["title"])
-                    if committed and commit_diff:
-                        diff_text = commit_diff
-                        self.store.update_task_fields(tid, diff_text=diff_text)
-                handover = (
-                    f"{coder_name} completed **{task['title']}** after {attempt} attempt(s).\n"
-                    f"- Review: approved by {rev_name}.\n"
-                    f"- QA: {qa_summary}\n"
-                    f"- Workspace: `{workspace}`"
-                    + (
-                        f" (branch `{task['branch_name']}`"
-                        + (", committed" if committed else "")
-                        + ")"
-                        if is_worktree
-                        else ""
+                if not code_res.success:
+                    last_feedback = code_res.error or code_res.summary
+                    await self._post_message(
+                        from_agent=coder_name,
+                        to_agent="team",
+                        msg_type="error",
+                        content=f"Attempt {attempt} hit an error on {tid}: {last_feedback}",
+                        project_id=project["id"],
+                        task_id=tid,
                     )
-                )
-                self.store.update_task_fields(tid, handover_summary=handover)
-                task = self.store.transition_task(tid, "done")
+                    continue
+
+                # Review stage
+                task = self.store.transition_task(tid, "in_review")
                 await self.broadcast("task_updated", task)
-                await self._set_agent(
-                    coder_id,
-                    state="handover",
-                    status_text=f"Handover ready: {tid}",
-                    room="boss_desk",
-                    current_task_id=tid,
+                rev_id = reviewer["id"] if reviewer else coder_id
+                rev_name = reviewer["name"] if reviewer else "Reviewer"
+                if reviewer:
+                    await self._set_agent(
+                        rev_id,
+                        state="reviewing",
+                        status_text=f"Reviewing {tid}",
+                        room="engineering",
+                        current_task_id=tid,
+                    )
+                rev_driver = build_driver(driver_mode, settings, reviewer, step_delay=self.demo_step_delay)
+                rev_res = await rev_driver.run(
+                    f"Review this git diff for task '{task['title']}':\n\n{diff_text[:4000]}",
+                    cwd=workspace,
+                    system_prompt=reviewer["system_prompt"] if reviewer else "",
+                    on_log=lambda line: self._log(tid, rev_id, line),
+                    stage="review",
+                    task_id=tid,
+                    task_title=task["title"],
+                    requirement=requirement,
+                    attempt=attempt,
+                    diff_text=diff_text,
+                    agent_name=rev_name,
+                    agent_role="Reviewer",
                 )
+                if tid in self._cancelled_tasks:
+                    return self.store.get_task(tid) or task
+                self._charge_tokens(rev_res.tokens_used, tier="balanced")
                 await self._post_message(
-                    from_agent=coder_name,
-                    to_agent="Sojol",
-                    msg_type="handover",
-                    content=f"Ready for Sojol's review! {task['title']} passed review & QA ({attempt} try).",
+                    from_agent=rev_name,
+                    to_agent=coder_name,
+                    msg_type="review",
+                    content=rev_res.summary,
                     project_id=project["id"],
                     task_id=tid,
                 )
-                await self.broadcast(
-                    "handover_ready",
-                    {"task_id": tid, "title": task["title"], "agent_name": coder_name},
-                )
-                return task
+                if reviewer:
+                    await self._set_agent(rev_id, state="idle", status_text="Ready", room="engineering")
 
-            last_feedback = qa_summary
-            if escalate_now:
-                break
+                if not rev_res.success:
+                    last_feedback = rev_res.summary
+                    continue
+
+                # QA Testing stage
+                task = self.store.transition_task(tid, "testing")
+                await self.broadcast("task_updated", task)
+                qa_id = qa["id"] if qa else coder_id
+                qa_name = qa["name"] if qa else "QA"
+                if qa:
+                    await self._set_agent(
+                        qa_id,
+                        state="testing",
+                        status_text=f"Testing {tid}",
+                        room="qa_lab",
+                        current_task_id=tid,
+                    )
+
+                test_cmd = (project.get("test_command") or "").strip()
+                if test_cmd and driver_mode != "demo":
+                    qa_ok, test_output = await self._run_test_command(test_cmd, workspace, tid, qa_id)
+                    qa_summary = "Automated test suite passed." if qa_ok else "Automated test suite failed."
+                else:
+                    qa_driver = build_driver(driver_mode, settings, qa, step_delay=self.demo_step_delay)
+                    qa_res = await qa_driver.run(
+                        f"Run QA verification for '{task['title']}'.",
+                        cwd=workspace,
+                        system_prompt=qa["system_prompt"] if qa else "",
+                        on_log=lambda line: self._log(tid, qa_id, line),
+                        stage="qa",
+                        task_id=tid,
+                        task_title=task["title"],
+                        requirement=requirement,
+                        attempt=attempt,
+                        agent_name=qa_name,
+                        agent_role="QA",
+                    )
+                    self._charge_tokens(qa_res.tokens_used, tier="fast")
+                    qa_ok = qa_res.success
+                    test_output = qa_res.output
+                    qa_summary = qa_res.summary
+                    if qa_res.data and qa_res.data.get("escalate"):
+                        escalate_now = True
+
+                if tid in self._cancelled_tasks:
+                    return self.store.get_task(tid) or task
+
+                self.store.update_task_fields(tid, test_output=test_output)
+                await self._post_message(
+                    from_agent=qa_name,
+                    to_agent=coder_name,
+                    msg_type="qa",
+                    content=qa_summary,
+                    project_id=project["id"],
+                    task_id=tid,
+                )
+                if qa:
+                    await self._set_agent(qa_id, state="idle", status_text="Ready", room="qa_lab")
+
+                if qa_ok:
+                    committed = False
+                    if is_worktree:
+                        committed, commit_diff = self._commit_worktree_changes(workspace, tid, task["title"])
+                        if committed and commit_diff:
+                            diff_text = commit_diff
+                            self.store.update_task_fields(tid, diff_text=diff_text)
+                    handover = (
+                        f"{coder_name} completed **{task['title']}** after {attempt} attempt(s).\n"
+                        f"- Review: approved by {rev_name}.\n"
+                        f"- QA: {qa_summary}\n"
+                        f"- Workspace: `{workspace}`"
+                        + (
+                            f" (branch `{task['branch_name']}`"
+                            + (", committed" if committed else "")
+                            + ")"
+                            if is_worktree
+                            else ""
+                        )
+                    )
+                    self.store.update_task_fields(tid, handover_summary=handover)
+                    task = self.store.transition_task(tid, "done")
+                    await self.broadcast("task_updated", task)
+                    await self._set_agent(
+                        coder_id,
+                        state="handover",
+                        status_text=f"Handover ready: {tid}",
+                        room="boss_desk",
+                        current_task_id=tid,
+                    )
+                    await self._post_message(
+                        from_agent=coder_name,
+                        to_agent="Sojol",
+                        msg_type="handover",
+                        content=f"Ready for Sojol's review! {task['title']} passed review & QA ({attempt} try).",
+                        project_id=project["id"],
+                        task_id=tid,
+                    )
+                    await self.broadcast(
+                        "handover_ready",
+                        {"task_id": tid, "title": task["title"], "agent_name": coder_name},
+                    )
+                    return task
+
+                last_feedback = qa_summary
+                if escalate_now:
+                    break
+        except asyncio.CancelledError:
+            await self._reset_agents_for_task(tid)
+            return self.store.get_task(tid) or task
+        finally:
+            self._running_task_futures.pop(tid, None)
+
+        if tid in self._cancelled_tasks:
+            return self.store.get_task(tid) or task
 
         # Retry exhausted or explicit blocker -> HITL escalation at Sojol's Desk
         task = self.store.transition_task(tid, "blocked")
@@ -990,10 +1048,64 @@ class OfficeOrchestrator:
                     current_task_id=None,
                 )
 
+    async def cancel_task(self, task_id: str) -> dict[str, Any]:
+        task = self.store.get_task(task_id)
+        if not task:
+            raise ValueError(f"Task {task_id} not found")
+        self._cancelled_tasks.add(task_id)
+        running = self._running_task_futures.pop(task_id, None)
+        if running is not None and not running.done():
+            running.cancel()
+        task = self.store.update_task_fields(task_id, handover_summary="Cancelled by Sojol.") or task
+        task = self.store.sync_task_status(task_id, "needs_human") or task
+        await self._reset_agents_for_task(task_id)
+        await self._post_message(
+            from_agent="Sojol",
+            to_agent="team",
+            msg_type="error",
+            content=f"Cancelled task {task_id}: {task.get('title', task_id)}",
+            project_id=task.get("project_id"),
+            task_id=task_id,
+        )
+        await self.broadcast("task_updated", task)
+        return task
+
+    async def recover_orphaned_runs(self) -> int:
+        """Recover tasks/agents left stuck after a server restart."""
+        recovered = 0
+        for task in self.store.list_office_tasks():
+            tid = task["task_id"]
+            if task.get("status") in ("in_progress", "in_review", "testing") and tid not in self._running_task_futures:
+                msg = "Server restarted while task was running. Click Retry to resume with current settings."
+                self.store.update_task_fields(tid, handover_summary=msg)
+                updated = self.store.sync_task_status(tid, "needs_human") or task
+                self.store.add_escalation(
+                    tid,
+                    msg,
+                    ["Interrupted by server restart"],
+                    ["Retry with current settings", "Approve as-is"],
+                )
+                await self.broadcast("task_updated", updated)
+                recovered += 1
+
+        active_task_ids = set(self._running_task_futures.keys())
+        for agent in self.store.list_agents():
+            if agent.get("state") in ("meeting", "coding", "reviewing", "testing"):
+                if agent.get("current_task_id") not in active_task_ids:
+                    await self._set_agent(
+                        agent["id"],
+                        state="idle",
+                        status_text="Ready",
+                        room=self._home_room_for_agent(agent),
+                        current_task_id=None,
+                    )
+        return recovered
+
     async def resume_task(self, task_id: str, answer: str, retry: bool = False) -> dict[str, Any]:
         existing_task = self.store.get_task(task_id)
         self.store.resolve_escalations_for_task(task_id, answer)
         if retry:
+            self._cancelled_tasks.discard(task_id)
             task = self.store.transition_task(task_id, "in_progress")
             await self._post_message(
                 from_agent="Sojol",
