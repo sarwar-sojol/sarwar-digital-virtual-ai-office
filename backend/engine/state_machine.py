@@ -89,6 +89,18 @@ class StateMachine:
             raise ValueError(f"Task {task_id} does not exist")
         return row[0]
 
+    def list_tasks(self) -> list[dict]:
+        """Return every task on the board as ``[{"task_id", "status"}, ...]``.
+
+        Rows are ordered by ``task_id``. This is the only place in the API
+        layer that knows the task-board schema; the FastAPI module never
+        opens its own sqlite connections.
+        """
+        cursor = self.conn.execute(
+            "SELECT task_id, status FROM tasks ORDER BY task_id"
+        )
+        return [{"task_id": row[0], "status": row[1]} for row in cursor]
+
     def _task_exists(self, task_id: str) -> bool:
         cursor = self.conn.execute(
             "SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)

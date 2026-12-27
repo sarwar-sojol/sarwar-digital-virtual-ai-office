@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+backend/state.db
+backend/state.db-shm
+backend/state.db-wal
+.worktrees/
+node_modules/
+frontend/dist/
+.env

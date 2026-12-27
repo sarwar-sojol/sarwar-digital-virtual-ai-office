@@ -83,6 +83,25 @@ def test_invalid_status_raises(sm):
 
 
 # ---------------------------------------------------------------------------
+# list_tasks
+# ---------------------------------------------------------------------------
+
+def test_list_tasks_empty_on_fresh_machine(sm):
+    """A fresh machine with no writes returns an empty list."""
+    assert sm.list_tasks() == []
+
+
+def test_list_tasks_returns_row_after_first_write(sm):
+    """After a first write, list_tasks returns the row in task_id order."""
+    sm.update_status("t1", "backlog")
+    sm.update_status("t0", "backlog")
+    assert sm.list_tasks() == [
+        {"task_id": "t0", "status": "backlog"},
+        {"task_id": "t1", "status": "backlog"},
+    ]
+
+
+# ---------------------------------------------------------------------------
 # get_status on a non-existent task
 # ---------------------------------------------------------------------------
 
