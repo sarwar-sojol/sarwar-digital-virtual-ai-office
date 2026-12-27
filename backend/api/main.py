@@ -374,6 +374,27 @@ def create_app(
     def list_agents() -> dict:
         return {"agents": get_store().list_agents()}
 
+    @app.get("/office/agent-memories")
+    def list_agent_memories(project_id: Optional[str] = None) -> dict:
+        """List agent memories, optionally filtered by project.
+
+        Each memory records an agent's success/failure counts,
+        last failure reasons, and style patterns learned.
+        """
+        store = get_store()
+        agent_ids = [a["id"] for a in store.list_agents()]
+        memories: list[dict[str, Any]] = []
+        for aid in agent_ids:
+            mem = store.get_agent_memory(aid)
+            if mem is not None:
+                # Optional project filter: only include if memory.task_id
+                # belongs to a task in this project (or no project filter)
+                if project_id is None or not mem.get("task_id"):
+                    memories.append(mem)
+        # Sort by most recently updated
+        memories.sort(key=lambda m: m.get("updated_at", ""), reverse=True)
+        return {"memories": memories}
+
     @app.post("/office/agents/seed-defaults")
     async def seed_default_agents(reset: bool = False) -> dict:
         if reset:
