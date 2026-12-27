@@ -449,7 +449,7 @@ class OfficeStore:
                 """
                 CREATE TABLE IF NOT EXISTS agent_memories (
                     id TEXT PRIMARY KEY,
-                    agent_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL UNIQUE,
                     task_id TEXT,
                     summary TEXT NOT NULL DEFAULT '',
                     success_count INTEGER NOT NULL DEFAULT 0,

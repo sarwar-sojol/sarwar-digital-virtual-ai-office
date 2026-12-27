@@ -8,7 +8,9 @@ Coordinates:
 - Reviewer + QA retry loop up to ``max_retries``
 - Persisted HITL escalation (``needs_human``) + Boss notification
 - Boss handover summary, Approve / Request Changes, and direct agent chat
-- Live WebSocket broadcasting to the Interactive 3D Office frontend
+- Live WebSocket broadcasting to the 2D Office frontend
+- Budget cap enforcement (clean ``needs_human`` escalation when exceeded)
+- Worktree cleanup on cancel/failure
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -34,6 +37,12 @@ _DEFAULT_HOME_ROOMS = {a["id"]: a["room"] for a in DEFAULT_AGENTS}
 EventListener = Callable[[dict[str, Any]], Awaitable[None]]
 
 TASK_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+BUDGET_EXCEEDED_MSG = "Budget exceeded"
+
+
+class BudgetExceeded(Exception):
+    """Raised when ``LLMRouter.track_cost`` hits ``budget_cap`` mid-task."""
 
 
 def _safe_task_id(raw: str) -> str:
@@ -328,8 +337,11 @@ class OfficeOrchestrator:
         try:
             # Scale raw tokens to per-1k units so budget_cap=1000 represents ~1M fast-equiv tokens
             self.router.track_cost(round(tokens / 1000.0, 4), tier=tier)
-        except Exception:
-            # Keep office alive if budget cap is hit; UI shows remaining=0.
+        except Exception as exc:
+            if BUDGET_EXCEEDED_MSG in str(exc):
+                raise BudgetExceeded(str(exc)) from exc
+            logger.exception("Failed to charge tokens for tier=%s", tier)
+            # Keep office alive for non-budget errors; UI shows remaining=0.
             pass
 
     def _prepare_workspace(
@@ -411,9 +423,7 @@ class OfficeOrchestrator:
             except json.JSONDecodeError:
                 idx = brace + 1
 
-        # 3. Fallback: split the raw requirement text into 1-3 implementable chunks when the
-        # model returned no parseable JSON. Better than one monolithic task: parallel role
-        # groups and retry feedback stay meaningful per chunk.
+        # 3. Fallback: split requirement into clean, non-overlapping tasks.
         req = (requirement or "").strip()
         if not req:
             return [
@@ -425,7 +435,6 @@ class OfficeOrchestrator:
                 }
             ]
 
-        # Sentence-level split keeps each chunk a coherent instruction.
         sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", req) if s.strip()]
         if len(sentences) >= 3:
             n = 3
@@ -433,17 +442,12 @@ class OfficeOrchestrator:
             n = 2
         else:
             n = 1
-        chunk_len = max(1, len(sentences) // n) if sentences else 1
 
         fallback_tasks: list[dict] = []
-        chunk_start = 0
+        chunk_size = max(1, math.ceil(len(sentences) / n)) if sentences else 1
         for i in range(n):
-            chunk = sentences[chunk_start : chunk_start + chunk_len] if sentences else []
-            chunk_start += chunk_len
-            if i == n - 1:
-                chunk = sentences[chunk_start - chunk_len :] if sentences else []
-            if not chunk:
-                chunk = [req]
+            start = i * chunk_size
+            chunk = sentences[start : start + chunk_size] if sentences else []
             text = " ".join(chunk).strip() or req
             title = text[:60] + ("..." if len(text) > 60 else "")
             fallback_tasks.append(
@@ -513,7 +517,11 @@ class OfficeOrchestrator:
         return res.returncode == 0
 
     def merge_task_branch(self, task_id: str) -> dict[str, Any]:
-        """Clean up worktree and merge the task branch into the repo's current branch."""
+        """Clean up worktree and merge the task branch into the repo's current branch.
+
+        On merge conflict, rebases the task branch onto the current branch and
+        retries the merge up to 2 times before escalating to needs_human.
+        """
         task = self.store.get_task(task_id)
         if not task:
             raise ValueError(f"Task {task_id} not found")
@@ -531,12 +539,29 @@ class OfficeOrchestrator:
         check = _git_cmd(repo_path, "rev-parse", "--verify", branch)
         if check.returncode != 0:
             raise ValueError(f"Branch '{branch}' does not exist in {repo_path}.")
-        res = _git_cmd(repo_path, "merge", "--no-edit", branch)
-        if res.returncode != 0:
+
+        last_detail = ""
+        for attempt in range(3):
             _git_cmd(repo_path, "merge", "--abort")
-            detail = (res.stderr or res.stdout).strip() or "Merge conflict detected."
-            raise ValueError(f"Merge failed for '{branch}': {detail}")
-        return {"merged": True, "branch": branch}
+            res = _git_cmd(repo_path, "merge", "--no-edit", branch)
+            if res.returncode == 0:
+                return {"merged": True, "branch": branch}
+            last_detail = (res.stderr or res.stdout).strip() or "Merge conflict detected."
+            if attempt == 2:
+                break
+            # Rebase task branch onto current branch and retry
+            _git_cmd(repo_path, "merge", "--abort")
+            cur_branch = (_git_cmd(repo_path, "branch", "--show-current").stdout.strip()) or "main"
+            rb = None
+            if _git_cmd(repo_path, "checkout", "-q", branch).returncode == 0:
+                rb = _git_cmd(repo_path, "rebase", cur_branch)
+                if rb.returncode != 0:
+                    _git_cmd(repo_path, "rebase", "--abort")
+                _git_cmd(repo_path, "checkout", "-q", cur_branch)
+            if rb is None or rb.returncode != 0:
+                break
+
+        raise ValueError(f"Merge failed for '{branch}' after 3 attempts: {last_detail}")
 
     # ------------------------------------------------------------------
     # Public workflows
@@ -1029,6 +1054,51 @@ class OfficeOrchestrator:
         except asyncio.CancelledError:
             await self._reset_agents_for_task(tid)
             return self.store.get_task(tid) or task
+        except BudgetExceeded as exc:
+            # Budget cap hit mid-task: clean HITL escalation with remaining_budget=0
+            await self._reset_agents_for_task(tid)
+            self.store.update_task_fields(
+                tid,
+                handover_summary=f"Budget exceeded before task could complete: {exc}",
+            )
+            task = self.store.sync_task_status(tid, "blocked") or task
+            task = self.store.sync_task_status(tid, "needs_human") or task
+            attempted = [f"Attempt {i}: charged tokens (budget cap reached)" for i in range(1, attempt + 1)]
+            options = [
+                "Raise budget cap in Settings and retry",
+                "Approve current draft as-is",
+                "Pause and edit manually",
+            ]
+            self.hitl.escalate(tid, blocker=str(exc), attempted=attempted, options=options)
+            esc = self.store.add_escalation(tid, str(exc), attempted, options)
+            task = self.store.update_task_fields(tid, handover_summary=f"Budget exceeded: {exc}")
+            task = self.store.sync_task_status(tid, "needs_human") or task
+            await self.broadcast("task_updated", task)
+            await self._set_agent(
+                coder_id,
+                state="needs_human",
+                status_text="Need Sojol!",
+                room="boss_desk",
+                current_task_id=tid,
+            )
+            await self._post_message(
+                from_agent=coder_name,
+                to_agent="Sojol",
+                msg_type="hitl",
+                content=f"Sojol, budget exceeded on {tid}: {exc}",
+                project_id=project.get("project_id") or project.get("id"),
+                task_id=tid,
+            )
+            await self.broadcast("hitl_alert", esc)
+            await self.broadcast(
+                "cost_updated",
+                {
+                    "total_spent": self.router.total_spent,
+                    "remaining_budget": self.router.get_remaining_budget(),
+                    "total_tokens": self.total_tokens_used,
+                },
+            )
+            return task  # type: ignore[return-value]
         finally:
             self._running_task_futures.pop(tid, None)
 
@@ -1129,6 +1199,13 @@ class OfficeOrchestrator:
         running = self._running_task_futures.pop(task_id, None)
         if running is not None and not running.done():
             running.cancel()
+        # Clean up isolated git worktree and its vendor/node_modules links
+        try:
+            task_dict = self.store.get_task(task_id)
+            if task_dict:
+                self.cleanup_task_worktree(task_dict)
+        except Exception:
+            logger.exception("Failed to cleanup worktree for cancelled task %s", task_id)
         task = self.store.update_task_fields(task_id, handover_summary="Cancelled by Sojol.") or task
         task = self.store.sync_task_status(task_id, "needs_human") or task
         await self._reset_agents_for_task(task_id)
