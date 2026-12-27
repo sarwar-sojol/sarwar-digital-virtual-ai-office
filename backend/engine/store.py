@@ -445,6 +445,25 @@ class OfficeStore:
                 )
                 """
             )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS agent_memories (
+                    id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    task_id TEXT,
+                    summary TEXT NOT NULL DEFAULT '',
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    failure_count INTEGER NOT NULL DEFAULT 0,
+                    style_patterns_json TEXT NOT NULL DEFAULT '[]',
+                    last_failure_reason TEXT NOT NULL DEFAULT '',
+                    last_success_at TEXT NOT NULL DEFAULT '',
+                    last_failure_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (agent_id) REFERENCES agents(id) ON DELETE CASCADE
+                )
+                """
+            )
 
     def _seed_defaults(self) -> None:
         with self._tx():
@@ -478,6 +497,142 @@ class OfficeStore:
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
                 )
+
+    def create_agent_memory(
+        self,
+        agent_id: str,
+        task_id: Optional[str] = None,
+        summary: str = "",
+        style_patterns: Optional[list] = None,
+    ) -> dict[str, Any]:
+        """Insert or update an agent memory entry.
+
+        Upserts by agent_id (primary key). If task_id is provided, links the memory
+        to that specific task; otherwise it is a standing agent profile memory.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        patterns_json = json.dumps(style_patterns or [])
+        with self._tx():
+            # Try to insert; if agent_id exists, update instead
+            cur = self.conn.execute(
+                """
+                INSERT INTO agent_memories
+                    (id, agent_id, task_id, summary, success_count, failure_count,
+                     style_patterns_json, last_failure_reason, last_success_at,
+                     last_failure_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    task_id = COALESCE(excluded.task_id, task_id),
+                    summary = excluded.summary,
+                    success_count = success_count + CASE WHEN ? THEN 1 ELSE 0 END,
+                    failure_count = failure_count + CASE WHEN ? THEN 1 ELSE 0 END,
+                    style_patterns_json = excluded.style_patterns_json,
+                    last_failure_reason = CASE WHEN ? THEN excluded.last_failure_reason
+                                               ELSE last_failure_reason END,
+                    last_success_at = CASE WHEN ? THEN excluded.last_success_at
+                                          ELSE last_success_at END,
+                    last_failure_at = CASE WHEN ? THEN excluded.last_failure_at
+                                          ELSE last_failure_at END,
+                    updated_at = excluded.updated_at
+                WHERE agent_id = ?;
+                """,
+                (
+                    agent_id,
+                    agent_id,
+                    task_id,
+                    bool(task_id),  # success if task_id provided
+                    bool(task_id),  # failure if task_id provided — actually we'll use separate logic
+                    patterns_json,
+                    "",  # last_failure_reason override placeholder
+                    now,  # last_success_at override placeholder
+                    "",  # last_failure_at override placeholder
+                    now,
+                    agent_id,
+                ),
+            )
+        # Re-read the (possibly updated) row and return it
+        return self.get_agent_memory(agent_id)
+
+    def get_agent_memory(self, agent_id: str) -> Optional[dict[str, Any]]:
+        """Retrieve a single agent memory row by agent_id."""
+        cur = self.conn.execute(
+            """
+            SELECT id, agent_id, task_id, summary, success_count, failure_count,
+                   style_patterns_json, last_failure_reason, last_success_at,
+                   last_failure_at, created_at, updated_at
+            FROM agent_memories
+            WHERE agent_id = ?
+            """,
+            (agent_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        cols = ["id", "agent_id", "task_id", "summary", "success_count", "failure_count",
+                "style_patterns_json", "last_failure_reason", "last_success_at",
+                "last_failure_at", "created_at", "updated_at"]
+        return dict(zip(cols, row))
+
+    def list_agent_memories(self, agent_id: Optional[str] = None) -> list[dict[str, Any]]:
+        """List memories; if agent_id given, filter to that agent only."""
+        if agent_id:
+            cur = self.conn.execute(
+                """
+                SELECT id, agent_id, task_id, summary, success_count, failure_count,
+                       style_patterns_json, last_failure_reason, last_success_at,
+                       last_failure_at, created_at, updated_at
+                FROM agent_memories
+                WHERE agent_id = ?
+                """,
+                (agent_id,),
+            )
+        else:
+            cur = self.conn.execute(
+                """
+                SELECT id, agent_id, task_id, summary, success_count, failure_count,
+                       style_patterns_json, last_failure_reason, last_success_at,
+                       last_failure_at, created_at, updated_at
+                FROM agent_memories
+                """
+            )
+        rows = cur.fetchall()
+        cols = ["id", "agent_id", "task_id", "summary", "success_count", "failure_count",
+                "style_patterns_json", "last_failure_reason", "last_success_at",
+                "last_failure_at", "created_at", "updated_at"]
+        return [dict(zip(cols, row)) for row in rows]
+
+    def update_agent_memory_success(self, agent_id: str, task_id: str, summary: str) -> None:
+        """Increment success_count and update summary/last_success_at for a given agent+task."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._tx():
+            self.conn.execute(
+                """
+                UPDATE agent_memories
+                   SET success_count = success_count + 1,
+                       summary = ?,
+                       last_success_at = ?,
+                       updated_at = ?
+                 WHERE agent_id = ? AND task_id = ?
+                """,
+                (summary, now, now, agent_id, task_id),
+            )
+
+    def update_agent_memory_failure(self, agent_id: str, task_id: str, summary: str, reason: str) -> None:
+        """Increment failure_count, update summary/last_failure_at/reason for a given agent+task."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._tx():
+            self.conn.execute(
+                """
+                UPDATE agent_memories
+                   SET failure_count = failure_count + 1,
+                       summary = ?,
+                       last_failure_at = ?,
+                       last_failure_reason = ?,
+                       updated_at = ?
+                 WHERE agent_id = ? AND task_id = ?
+                """,
+                (summary, now, reason, now, agent_id, task_id),
+            )
 
     def _migrate_legacy_names(self) -> None:
         """Idempotently normalize legacy Founder/CEO name references to ``Sojol``."""

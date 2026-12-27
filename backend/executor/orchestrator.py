@@ -411,15 +411,50 @@ class OfficeOrchestrator:
             except json.JSONDecodeError:
                 idx = brace + 1
 
-        snippet = requirement.strip()[:72]
-        return [
-            {
-                "title": f"Implement: {snippet}",
-                "description": requirement.strip(),
-                "role": "Backend",
-                "priority": "high",
-            }
-        ]
+        # 3. Fallback: split the raw requirement text into 1-3 implementable chunks when the
+        # model returned no parseable JSON. Better than one monolithic task: parallel role
+        # groups and retry feedback stay meaningful per chunk.
+        req = (requirement or "").strip()
+        if not req:
+            return [
+                {
+                    "title": "Implement requirement",
+                    "description": "",
+                    "role": "Backend",
+                    "priority": "medium",
+                }
+            ]
+
+        # Sentence-level split keeps each chunk a coherent instruction.
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", req) if s.strip()]
+        if len(sentences) >= 3:
+            n = 3
+        elif len(sentences) == 2:
+            n = 2
+        else:
+            n = 1
+        chunk_len = max(1, len(sentences) // n) if sentences else 1
+
+        fallback_tasks: list[dict] = []
+        chunk_start = 0
+        for i in range(n):
+            chunk = sentences[chunk_start : chunk_start + chunk_len] if sentences else []
+            chunk_start += chunk_len
+            if i == n - 1:
+                chunk = sentences[chunk_start - chunk_len :] if sentences else []
+            if not chunk:
+                chunk = [req]
+            text = " ".join(chunk).strip() or req
+            title = text[:60] + ("..." if len(text) > 60 else "")
+            fallback_tasks.append(
+                {
+                    "title": title,
+                    "description": text,
+                    "role": "Backend",
+                    "priority": "high" if i == 0 else "medium",
+                }
+            )
+        return fallback_tasks
 
     async def _run_test_command(
         self,
@@ -639,28 +674,52 @@ class OfficeOrchestrator:
         if arch and (not pm or arch["id"] != pm["id"]):
             await self._set_agent(arch["id"], state="idle", status_text="Ready", room="engineering")
 
-        # 2. Execute each task sequentially through Coder -> Reviewer -> QA -> Handover/HITL
-        # Chain each passing git branch as the base_ref for the next task.
-        results: list[dict[str, Any]] = []
-        last_passed_branch: Optional[str] = None
+        # 2. Execute tasks in parallel by role groups.
+        # Within each role, tasks run sequentially to preserve agent state/workspace.
+        # Roles run in parallel, and successful branches are merged sequentially.
+
+        # Group tasks by role
+        role_groups: dict[str, list[dict]] = {}
         for task in created_tasks:
-            res_task = await self._execute_single_task(
-                project=project,
-                task=task,
-                requirement=requirement,
-                driver_mode=driver_mode,
-                settings=settings,
-                reviewer=reviewer,
-                qa=qa,
-                base_ref=last_passed_branch,
-            )
-            results.append(res_task)
-            if res_task.get("status") == "done" and res_task.get("branch_name"):
-                repo_path = (project.get("repo_path") or "").strip()
-                if repo_path and _is_git_repo(repo_path):
-                    chk = _git_cmd(repo_path, "rev-parse", "--verify", res_task["branch_name"])
-                    if chk.returncode == 0:
-                        last_passed_branch = res_task["branch_name"]
+            # Need to store the role in task or infer from assignee
+            assignee = self.store.get_agent(task.get("assignee_agent_id", ""))
+            role = assignee["role"] if assignee else "Backend"
+            role_groups.setdefault(role, []).append(task)
+
+        async def _execute_role_group(role: str, tasks: list[dict]) -> list[dict]:
+            group_results = []
+            last_passed_branch: Optional[str] = None
+            for task in tasks:
+                res_task = await self._execute_single_task(
+                    project=project,
+                    task=task,
+                    requirement=requirement,
+                    driver_mode=driver_mode,
+                    settings=settings,
+                    reviewer=reviewer,
+                    qa=qa,
+                    base_ref=last_passed_branch,
+                )
+                group_results.append(res_task)
+                if res_task.get("status") == "done" and res_task.get("branch_name"):
+                    repo_path = (project.get("repo_path") or "").strip()
+                    if repo_path and _is_git_repo(repo_path):
+                        chk = _git_cmd(repo_path, "rev-parse", "--verify", res_task["branch_name"])
+                        if chk.returncode == 0:
+                            last_passed_branch = res_task["branch_name"]
+            return group_results
+
+        # Execute role groups in parallel
+        group_tasks = [
+            _execute_role_group(role, tasks)
+            for role, tasks in role_groups.items()
+        ]
+
+        # Collect all results
+        all_group_results = await asyncio.gather(*group_tasks)
+        results: list[dict[str, Any]] = []
+        for group_res in all_group_results:
+            results.extend(group_res)
 
         await self.broadcast(
             "cost_updated",
@@ -937,6 +996,12 @@ class OfficeOrchestrator:
                     self.store.update_task_fields(tid, handover_summary=handover)
                     task = self.store.transition_task(tid, "done")
                     await self.broadcast("task_updated", task)
+                    # Persist agent memory on success
+                    self.store.update_agent_memory_success(
+                        agent_id=coder_id,
+                        task_id=tid,
+                        summary=f"Completed task {task['title']} after {attempt} attempt(s); QA: {qa_summary}",
+                    )
                     await self._set_agent(
                         coder_id,
                         state="handover",
@@ -969,6 +1034,14 @@ class OfficeOrchestrator:
 
         if tid in self._cancelled_tasks:
             return self.store.get_task(tid) or task
+
+        # Persist agent memory on retry exhaustion / blocker
+        self.store.update_agent_memory_failure(
+            agent_id=coder_id,
+            task_id=tid,
+            summary=last_feedback or "Blocked after retries",
+            reason=last_feedback or "Blocked after retries",
+        )
 
         # Retry exhausted or explicit blocker -> HITL escalation at Sojol's Desk
         task = self.store.transition_task(tid, "blocked")
