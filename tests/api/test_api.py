@@ -5,6 +5,7 @@ ever constructs the default ``backend/state.db`` (a previous task polluted
 the repo that way).
 """
 
+import importlib
 from pathlib import Path
 
 import pytest
@@ -38,25 +39,53 @@ def to_needs_human(sm, task_id="t1"):
 # App construction side effects
 # ---------------------------------------------------------------------------
 
-def test_import_and_default_app_create_no_state_db():
+def test_import_and_default_app_create_no_state_db(monkeypatch, tmp_path):
     """Importing the module (which builds the module-level `app`) and
     calling create_app() must not create backend/state.db — defaults are
     constructed lazily on first request, mirroring the HITLEngine pattern."""
     import backend.api.main as main
 
+    monkeypatch.chdir(tmp_path)
+    main = importlib.reload(main)
+
     assert not Path("backend/state.db").exists()
     app = main.app
-    fresh = create_app()
+    fresh = main.create_app()
     assert app is not None
     assert fresh is not None
     assert not Path("backend/state.db").exists()
 
 
-def test_building_test_app_creates_no_default_state_db(sm):
+def test_building_test_app_creates_no_default_state_db(sm, monkeypatch, tmp_path):
     """Building the app with an injected StateMachine must not touch the
     default backend/state.db path either."""
+    monkeypatch.chdir(tmp_path)
     create_app(sm=sm)
     assert not Path("backend/state.db").exists()
+
+
+# ---------------------------------------------------------------------------
+# CORS middleware (Fix: Vite dev server on :5173 must be allowed cross-origin)
+# ---------------------------------------------------------------------------
+
+def test_cors_preflight_tasks_allows_vite_origin(client):
+    """An OPTIONS preflight from the Vite dev origin to /tasks is allowed."""
+    res = client.options(
+        "/tasks",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert res.status_code == 200
+    assert res.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+def test_cors_get_tasks_from_vite_origin(client):
+    """A GET /tasks from the Vite dev origin carries the CORS allow header."""
+    res = client.get("/tasks", headers={"Origin": "http://localhost:5173"})
+    assert res.status_code == 200
+    assert res.headers["access-control-allow-origin"] == "http://localhost:5173"
 
 
 # ---------------------------------------------------------------------------

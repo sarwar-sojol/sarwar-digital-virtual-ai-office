@@ -26,22 +26,48 @@ def test_first_write_not_backlog_raises(sm):
 
 
 # ---------------------------------------------------------------------------
-# Invalid transition: testing -> done is NOT allowed
+# Direct completion and retry edges
 # ---------------------------------------------------------------------------
 
-def test_testing_to_done_not_allowed(sm):
-    """`done` is reachable only from `needs_human`, not directly from `testing`."""
-    sm.update_status("t1", "backlog")
-    sm.update_status("t1", "assigned")
+def test_testing_to_done_allowed(sm):
+    """`testing` can transition directly to `done` when QA passes."""
+    for status in ("backlog", "assigned", "in_progress", "in_review", "testing"):
+        sm.update_status("t1", status)
+    sm.update_status("t1", "done")
+    assert sm.get_status("t1") == "done"
+
+
+def test_review_and_testing_retry_to_in_progress(sm):
+    """Review and QA failures can loop back to `in_progress`."""
+    for status in ("backlog", "assigned", "in_progress", "in_review"):
+        sm.update_status("t1", status)
     sm.update_status("t1", "in_progress")
     sm.update_status("t1", "in_review")
     sm.update_status("t1", "testing")
-    with pytest.raises(ValueError, match="Invalid transition from testing to done"):
+    sm.update_status("t1", "in_progress")
+    assert sm.get_status("t1") == "in_progress"
+
+
+def test_needs_human_to_in_progress_allowed(sm):
+    """A human answer can send a task back to `in_progress` for rework."""
+    for status in (
+        "backlog", "assigned", "in_progress", "in_review",
+        "testing", "blocked", "needs_human",
+    ):
+        sm.update_status("t1", status)
+    sm.update_status("t1", "in_progress")
+    assert sm.get_status("t1") == "in_progress"
+
+
+def test_backlog_to_done_not_allowed(sm):
+    """Illegal jumps such as `backlog -> done` still raise ValueError."""
+    sm.update_status("t1", "backlog")
+    with pytest.raises(ValueError, match="Invalid transition from backlog to done"):
         sm.update_status("t1", "done")
 
 
 def test_testing_to_blocked_allowed(sm):
-    """`testing` can transition to `blocked` (the only legal exit from testing)."""
+    """`testing` can still transition to `blocked` on retry exhaustion."""
     sm.update_status("t1", "backlog")
     sm.update_status("t1", "assigned")
     sm.update_status("t1", "in_progress")

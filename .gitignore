@@ -4,7 +4,12 @@ __pycache__/
 backend/state.db
 backend/state.db-shm
 backend/state.db-wal
+backend/sandboxes/
 .worktrees/
+.claude/
+.superpowers/
 node_modules/
 frontend/dist/
 .env
+frontend/.env
+*.log

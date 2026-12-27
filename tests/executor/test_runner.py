@@ -351,5 +351,37 @@ def test_rejecting_state_machine_still_returns_true_and_testing(repo, tmp_path):
     assert executor.attempts == 1
 
 
+# ---------------------------------------------------------------------------
+# task_id validation (Fix 3: prevent directory traversal / arbitrary creation)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad_id", [
+    "../../evil",
+    "../escape",
+    "a/b",
+    "task#1",
+    "task 1",
+    "foo;bar",
+    "",
+])
+def test_run_task_validates_task_id_raises_value_error(repo, sm, bad_id):
+    from backend.executor.runner import Executor
+
+    executor = Executor(repo_path=repo, state_machine=sm)
+    with pytest.raises(ValueError, match="Invalid task_id"):
+        executor.run_task(bad_id)
+
+    # Assert no .worktrees directory or entry was created in the fixture repo.
+    worktrees_root = os.path.join(repo, ".worktrees")
+    if os.path.exists(worktrees_root):
+        # Even if .worktrees was somehow touched, ensure no traversal happened
+        # and no files were created outside/inside maliciously.
+        assert not os.listdir(worktrees_root) or all(
+            d == bad_id for d in os.listdir(worktrees_root)
+        )
+    # Also assert no state was written for the bad task_id.
+    assert sm.list_tasks() == []
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

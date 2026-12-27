@@ -18,11 +18,25 @@ creation conflicts) the task transitions to "blocked".
 """
 
 import os
+import re
 import subprocess
 from typing import Callable, Optional
 
 from backend.engine.router import LLMRouter
 from backend.engine.state_machine import StateMachine
+
+
+# task_id becomes a directory name under <repo>/.worktrees/<task_id> (and a
+# branch name task-<task_id>), so it must stay filesystem-safe. Anything with a
+# path separator, dot segment, or shell-metacharacter is rejected before it can
+# reach os.path.join / os.makedirs / git.
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_task_id(task_id: str) -> None:
+    """Reject a task_id that would escape the .worktrees sandbox."""
+    if not isinstance(task_id, str) or not TASK_ID_RE.match(task_id):
+        raise ValueError(f"Invalid task_id: {task_id!r}")
 
 
 def _git(repo_path: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -265,6 +279,11 @@ class Executor:
         transition -- never an escaping exception.
         """
         sm = self.state_machine
+
+        # 0. Validate task_id BEFORE any filesystem work or state-machine
+        #    write: task_id becomes a directory under .worktrees, so a value
+        #    like "../../evil" must never reach os.path.join/os.makedirs/git.
+        _validate_task_id(task_id)
 
         # 1. Ensure the task exists: the first write MUST be "backlog".
         if not self._exists(sm, task_id):
